@@ -17,16 +17,19 @@ limitations under the License.
 package numatopo
 
 import (
-	"encoding/json"
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"k8s.io/klog/v2"
+	podresv1 "k8s.io/kubelet/pkg/apis/podresources/v1"
 
 	"volcano.sh/apis/pkg/apis/nodeinfo/v1alpha1"
 
@@ -39,20 +42,9 @@ const (
 	nvidiaPCIVendor = "0x10de"
 )
 
-type checkpointData struct {
-	Data checkpointDataInner `json:"Data"`
-}
-
-type checkpointDataInner struct {
-	PodDeviceEntries  []podDeviceEntry    `json:"PodDeviceEntries"`
-	RegisteredDevices map[string][]string `json:"RegisteredDevices"`
-}
-
-type podDeviceEntry struct {
-	ResourceName string   `json:"ResourceName"`
-	DeviceIDs    []string `json:"DeviceIDs"`
-}
-
+// nvidiaGPUResourceName is both the extended resource the scheduler's GPU hint
+// provider looks up and the key this exporter writes into numares, so the two
+// must match.
 const nvidiaGPUResourceName = "nvidia.com/gpu"
 
 // GPUNumaInfo is the object to maintain the gpu information
@@ -71,7 +63,7 @@ func NewGPUNumaInfo() *GPUNumaInfo {
 
 // Name return function name
 func (info *GPUNumaInfo) Name() string {
-	return "gpu"
+	return nvidiaGPUResourceName
 }
 
 // Update returns the latest gpu numa info
@@ -82,9 +74,25 @@ func (info *GPUNumaInfo) Update(opt *args.Argument) NumaInfo {
 		pciPath = args.DefaultPCIDevicePath
 	}
 
+	procPath := opt.NvidiaGPUProcPath
+	if procPath == "" {
+		procPath = args.DefaultNvidiaGPUProcPath
+	}
+
 	newInfo := NewGPUNumaInfo()
 	newInfo.gpuDevices = discoverGPUs(pciPath)
-	newInfo.allocatedGPUs = getAllocatedGPUs(opt.DevicePluginCheckpoint, len(newInfo.gpuDevices))
+	if len(newInfo.gpuDevices) > 0 {
+		ids := deviceIDIndex(newInfo.gpuDevices, readGPUIdentities(procPath))
+		allocs, err := listGPUAllocations()
+		if err != nil {
+			// Keep the last known allocations rather than reporting every
+			// GPU as free, which would invite the scheduler to overcommit.
+			klog.Errorf("Failed to read GPU allocations from the PodResources API: %v", err)
+			newInfo.allocatedGPUs = info.allocatedGPUs
+		} else {
+			newInfo.allocatedGPUs = allocatedGPUs(allocs, ids)
+		}
+	}
 
 	if !reflect.DeepEqual(newInfo.gpuDevices, info.gpuDevices) ||
 		!reflect.DeepEqual(newInfo.allocatedGPUs, info.allocatedGPUs) {
@@ -228,49 +236,144 @@ func readSysfsString(path string) string {
 	return strings.TrimSpace(string(data))
 }
 
-func getAllocatedGPUs(checkpointPath string, totalGPUs int) map[int]bool {
-	allocated := make(map[int]bool)
-	if checkpointPath == "" {
-		return allocated
-	}
+// gpuIdentity is what the NVIDIA driver reports for one GPU in
+// /proc/driver/nvidia/gpus/<bdf>/information.
+type gpuIdentity struct {
+	uuid  string
+	minor int
+}
 
-	data, err := os.ReadFile(checkpointPath)
+// readGPUIdentities maps each GPU's PCI address (BDF) to its UUID and device
+// minor number. Device plugins name GPUs by one of the two, never by the
+// BDF-sorted index this exporter reports, so this is the link between them.
+func readGPUIdentities(procPath string) map[string]gpuIdentity {
+	ids := make(map[string]gpuIdentity)
+	entries, err := os.ReadDir(procPath)
 	if err != nil {
-		klog.V(4).Infof("Failed to read device plugin checkpoint %s: %v", checkpointPath, err)
-		return allocated
+		klog.Warningf("Can't read %s, so GPU allocations can't be matched to GPUs: %v", procPath, err)
+		return ids
 	}
-
-	var cp checkpointData
-	if err := json.Unmarshal(data, &cp); err != nil {
-		klog.Errorf("Failed to parse device plugin checkpoint: %v", err)
-		return allocated
-	}
-
-	registered := cp.Data.RegisteredDevices[nvidiaGPUResourceName]
-	if len(registered) == 0 {
-		return allocated
-	}
-
-	devToIndex := make(map[string]int, len(registered))
-	for i, devID := range registered {
-		if i < totalGPUs {
-			devToIndex[devID] = i
-		}
-	}
-
-	for _, entry := range cp.Data.PodDeviceEntries {
-		if entry.ResourceName != nvidiaGPUResourceName {
+	for _, entry := range entries {
+		bdf := strings.ToLower(entry.Name())
+		data, err := os.ReadFile(filepath.Join(procPath, entry.Name(), "information"))
+		if err != nil {
+			klog.V(4).Infof("Failed to read GPU information for %s: %v", bdf, err)
 			continue
 		}
-		for _, devID := range entry.DeviceIDs {
-			if idx, ok := devToIndex[devID]; ok {
-				allocated[idx] = true
+		id := parseGPUInformation(string(data))
+		if id.uuid == "" && id.minor < 0 {
+			continue
+		}
+		ids[bdf] = id
+	}
+	return ids
+}
+
+// parseGPUInformation reads the "GPU UUID" and "Device Minor" lines of a
+// driver information file. Missing fields come back as "" and -1.
+func parseGPUInformation(text string) gpuIdentity {
+	id := gpuIdentity{minor: -1}
+	for _, line := range strings.Split(text, "\n") {
+		key, value, ok := strings.Cut(line, ":")
+		if !ok {
+			continue
+		}
+		value = strings.TrimSpace(value)
+		switch strings.TrimSpace(key) {
+		case "GPU UUID":
+			id.uuid = value
+		case "Device Minor":
+			if n, err := strconv.Atoi(value); err == nil {
+				id.minor = n
 			}
 		}
 	}
+	return id
+}
 
-	klog.V(4).Infof("GPU allocation: %d total, %d allocated, %d free",
-		totalGPUs, len(allocated), totalGPUs-len(allocated))
+// deviceIDIndex maps every device ID a device plugin may report for a GPU to
+// that GPU's index:
+//   - NVIDIA k8s-device-plugin and GPU Operator: the GPU UUID
+//   - GKE's built-in plugin: "nvidia<minor>"
+func deviceIDIndex(gpus map[int]v1alpha1.GPUInfo, ids map[string]gpuIdentity) map[string]int {
+	index := make(map[string]int, len(gpus)*2)
+	for idx, gpu := range gpus {
+		id, ok := ids[strings.ToLower(gpu.BusID)]
+		if !ok {
+			klog.V(4).Infof("No driver information for GPU %d (%s); its allocation can't be tracked", idx, gpu.BusID)
+			continue
+		}
+		if id.uuid != "" {
+			index[id.uuid] = idx
+		}
+		if id.minor >= 0 {
+			index[fmt.Sprintf("nvidia%d", id.minor)] = idx
+		}
+	}
+	return index
+}
 
+// gkeSharedSuffix matches the "/vgpu<N>" GKE adds to time-shared GPUs.
+var gkeSharedSuffix = regexp.MustCompile(`/vgpu[0-9]+$`)
+
+// normalizeDeviceID strips the suffixes device plugins add when one GPU is
+// shared, so every replica points at the same physical GPU:
+//   - NVIDIA time-slicing and MPS: "<uuid>::<replica>"
+//   - GKE time-sharing: "nvidia<minor>/vgpu<N>"
+func normalizeDeviceID(id string) string {
+	if i := strings.Index(id, "::"); i >= 0 {
+		id = id[:i]
+	}
+	return gkeSharedSuffix.ReplaceAllString(id, "")
+}
+
+// isGPUResource reports whether a device plugin resource hands out whole or
+// shared NVIDIA GPUs: nvidia.com/gpu, or nvidia.com/gpu.shared when the
+// plugin renames shared GPUs. MIG resources (nvidia.com/mig-*) are separate.
+func isGPUResource(name string) bool {
+	return name == nvidiaGPUResourceName || strings.HasPrefix(name, nvidiaGPUResourceName+".")
+}
+
+// listGPUAllocations returns the GPU device IDs assigned to running
+// containers. It is a variable so tests can replace the kubelet call.
+var listGPUAllocations = func() ([]string, error) {
+	if client == nil {
+		return nil, fmt.Errorf("PodResourcesListerClient is not initialized")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	resp, err := client.List(ctx, &podresv1.ListPodResourcesRequest{})
+	if err != nil {
+		return nil, fmt.Errorf("failed to list pod resources: %w", err)
+	}
+	var ids []string
+	for _, pod := range resp.GetPodResources() {
+		for _, container := range pod.GetContainers() {
+			for _, dev := range container.GetDevices() {
+				if isGPUResource(dev.GetResourceName()) {
+					ids = append(ids, dev.GetDeviceIds()...)
+				}
+			}
+		}
+	}
+	return ids, nil
+}
+
+// allocatedGPUs turns allocated device IDs into the set of GPU indices in use.
+// IDs it can't place, such as MIG instance UUIDs, are logged and skipped.
+func allocatedGPUs(deviceIDs []string, index map[string]int) map[int]bool {
+	allocated := make(map[int]bool)
+	unplaced := 0
+	for _, raw := range deviceIDs {
+		idx, ok := index[normalizeDeviceID(raw)]
+		if !ok {
+			unplaced++
+			klog.V(4).Infof("Allocated GPU device %q doesn't match any discovered GPU", raw)
+			continue
+		}
+		allocated[idx] = true
+	}
+	klog.V(4).Infof("GPU allocation: %d GPUs in use, %d device IDs not matched", len(allocated), unplaced)
 	return allocated
 }

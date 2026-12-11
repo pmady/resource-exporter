@@ -17,10 +17,14 @@ limitations under the License.
 package numatopo
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
+	"strconv"
 	"testing"
 
+	podresv1 "k8s.io/kubelet/pkg/apis/podresources/v1"
 	"volcano.sh/apis/pkg/apis/nodeinfo/v1alpha1"
 
 	"volcano.sh/resource-exporter/pkg/args"
@@ -153,8 +157,10 @@ func TestReadDeviceModel(t *testing.T) {
 func TestGPUNumaInfoInterface(t *testing.T) {
 	info := NewGPUNumaInfo()
 
-	if info.Name() != "gpu" {
-		t.Errorf("Name() = %q, want %q", info.Name(), "gpu")
+	// The scheduler looks up numares["nvidia.com/gpu"]; any other key leaves
+	// the GPU hint provider with nothing to work on.
+	if info.Name() != "nvidia.com/gpu" {
+		t.Errorf("Name() = %q, want %q", info.Name(), "nvidia.com/gpu")
 	}
 
 	// Empty GPU list should return empty resource info
@@ -310,7 +316,8 @@ func TestGPUNumaInfoUpdate_UsesPCIDevicePath(t *testing.T) {
 	createFakePCIDevice(t, tmpDir, "0000:3b:00.0", nvidiaPCIVendor, gpuPCIClass3D, "0")
 	createFakePCIDevice(t, tmpDir, "0000:af:00.0", nvidiaPCIVendor, gpuPCIClass3D, "1")
 
-	opt := &args.Argument{PCIDevicePath: tmpDir}
+	stubGPUAllocations(t, nil, nil)
+	opt := &args.Argument{PCIDevicePath: tmpDir, NvidiaGPUProcPath: t.TempDir()}
 	info := NewGPUNumaInfo()
 
 	updated := info.Update(opt)
@@ -348,87 +355,177 @@ func TestDiscoverGPUs_NoNvidiaGPUs(t *testing.T) {
 	}
 }
 
-func TestGetAllocatedGPUs_EmptyPath(t *testing.T) {
-	got := getAllocatedGPUs("", 4)
-	if len(got) != 0 {
-		t.Errorf("empty path should return empty map, got %v", got)
+// stubGPUAllocations replaces the kubelet call for the duration of a test.
+func stubGPUAllocations(t *testing.T, ids []string, err error) {
+	t.Helper()
+	orig := listGPUAllocations
+	listGPUAllocations = func() ([]string, error) { return ids, err }
+	t.Cleanup(func() { listGPUAllocations = orig })
+}
+
+// createFakeGPUProc writes a driver information file the way the NVIDIA
+// driver lays out /proc/driver/nvidia/gpus/<bdf>/information.
+func createFakeGPUProc(t *testing.T, dir, bdf, uuid string, minor int) {
+	t.Helper()
+	gpuDir := filepath.Join(dir, bdf)
+	if err := os.MkdirAll(gpuDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	info := "Model: \t\t NVIDIA A100-SXM4-80GB\n" +
+		"IRQ:   \t\t 123\n" +
+		"GPU UUID: \t " + uuid + "\n" +
+		"Video BIOS: \t 92.00.45.00.03\n" +
+		"Bus Type: \t PCIe\n" +
+		"Bus Location: \t " + bdf + "\n" +
+		"Device Minor: \t " + strconv.Itoa(minor) + "\n" +
+		"GPU Excluded:\t No\n"
+	if err := os.WriteFile(filepath.Join(gpuDir, "information"), []byte(info), 0o644); err != nil {
+		t.Fatal(err)
 	}
 }
 
-func TestGetAllocatedGPUs_MissingFile(t *testing.T) {
-	got := getAllocatedGPUs("/nonexistent/path", 4)
-	if len(got) != 0 {
-		t.Errorf("missing file should return empty map, got %v", got)
-	}
-}
-
-func TestGetAllocatedGPUs_ValidCheckpoint(t *testing.T) {
-	checkpoint := `{
-		"Data": {
-			"PodDeviceEntries": [
-				{
-					"ResourceName": "nvidia.com/gpu",
-					"DeviceIDs": ["GPU-aaa", "GPU-bbb"]
-				}
-			],
-			"RegisteredDevices": {
-				"nvidia.com/gpu": ["GPU-aaa", "GPU-bbb", "GPU-ccc", "GPU-ddd"]
-			}
-		}
-	}`
-
-	tmpFile, err := os.CreateTemp("", "checkpoint")
+func TestParseGPUInformation(t *testing.T) {
+	dir := t.TempDir()
+	createFakeGPUProc(t, dir, "0000:3b:00.0", "GPU-6dd0ed9d-0000", 6)
+	data, err := os.ReadFile(filepath.Join(dir, "0000:3b:00.0", "information"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer os.Remove(tmpFile.Name())
+	got := parseGPUInformation(string(data))
+	if got.uuid != "GPU-6dd0ed9d-0000" || got.minor != 6 {
+		t.Errorf("parseGPUInformation() = %+v, want uuid GPU-6dd0ed9d-0000 minor 6", got)
+	}
 
-	if _, err := tmpFile.WriteString(checkpoint); err != nil {
-		t.Fatal(err)
-	}
-	tmpFile.Close()
-
-	got := getAllocatedGPUs(tmpFile.Name(), 4)
-	if len(got) != 2 {
-		t.Fatalf("expected 2 allocated, got %d", len(got))
-	}
-	if !got[0] || !got[1] {
-		t.Errorf("expected GPU 0 and 1 allocated, got %v", got)
-	}
-	if got[2] || got[3] {
-		t.Errorf("expected GPU 2 and 3 free, got %v", got)
+	if empty := parseGPUInformation("Model: something\n"); empty.uuid != "" || empty.minor != -1 {
+		t.Errorf("missing fields = %+v, want empty uuid and minor -1", empty)
 	}
 }
 
-func TestGetAllocatedGPUs_NoGPUEntries(t *testing.T) {
-	checkpoint := `{
-		"Data": {
-			"PodDeviceEntries": [
-				{
-					"ResourceName": "other.device/foo",
-					"DeviceIDs": ["DEV-111"]
-				}
-			],
-			"RegisteredDevices": {
-				"nvidia.com/gpu": ["GPU-aaa", "GPU-bbb"]
-			}
+func TestNormalizeDeviceID(t *testing.T) {
+	for in, want := range map[string]string{
+		"GPU-aaa":        "GPU-aaa",
+		"GPU-aaa::3":     "GPU-aaa", // NVIDIA time-slicing or MPS replica
+		"nvidia0":        "nvidia0",
+		"nvidia2/vgpu11": "nvidia2", // GKE time-sharing
+		"nvidia2/gi1":    "nvidia2/gi1",
+	} {
+		if got := normalizeDeviceID(in); got != want {
+			t.Errorf("normalizeDeviceID(%q) = %q, want %q", in, got, want)
 		}
-	}`
-
-	tmpFile, err := os.CreateTemp("", "checkpoint")
-	if err != nil {
-		t.Fatal(err)
 	}
-	defer os.Remove(tmpFile.Name())
+}
 
-	if _, err := tmpFile.WriteString(checkpoint); err != nil {
-		t.Fatal(err)
+func TestIsGPUResource(t *testing.T) {
+	for name, want := range map[string]bool{
+		"nvidia.com/gpu":         true,
+		"nvidia.com/gpu.shared":  true,
+		"nvidia.com/mig-1g.10gb": false,
+		"nvidia.com/gpux":        false,
+		"amd.com/gpu":            false,
+	} {
+		if got := isGPUResource(name); got != want {
+			t.Errorf("isGPUResource(%q) = %v, want %v", name, got, want)
+		}
 	}
-	tmpFile.Close()
+}
 
-	got := getAllocatedGPUs(tmpFile.Name(), 2)
-	if len(got) != 0 {
-		t.Errorf("no GPU allocations expected, got %v", got)
+// eightGPUNode reproduces the node from volcano-sh/volcano#4998: 8 GPUs, BDF
+// order 0-7, but the driver's minor numbers and the device plugin's order
+// don't follow BDF order.
+func eightGPUNode(t *testing.T) (*args.Argument, []string) {
+	t.Helper()
+	pci, proc := t.TempDir(), t.TempDir()
+	bdfs := []string{
+		"0002:00:01.0", "0002:00:02.0", "0002:00:03.0", "0002:00:04.0",
+		"0003:00:01.0", "0003:00:02.0", "0003:00:03.0", "0003:00:04.0",
+	}
+	uuids := make([]string, len(bdfs))
+	for i, bdf := range bdfs {
+		numa := "0"
+		if i >= 4 {
+			numa = "1"
+		}
+		createFakePCIDevice(t, pci, bdf, nvidiaPCIVendor, gpuPCIClass3D, numa)
+		uuids[i] = "GPU-uuid-" + strconv.Itoa(i)
+		// Minor numbers reversed relative to BDF order.
+		createFakeGPUProc(t, proc, bdf, uuids[i], 7-i)
+	}
+	return &args.Argument{PCIDevicePath: pci, NvidiaGPUProcPath: proc}, uuids
+}
+
+func TestUpdate_AllocationsByUUID(t *testing.T) {
+	opt, uuids := eightGPUNode(t)
+	// A pod holding GPUs 0-3 (all NUMA 0), listed in an arbitrary order and
+	// with a time-slicing suffix on one of them.
+	stubGPUAllocations(t, []string{uuids[2], uuids[0] + "::1", uuids[3], uuids[1]}, nil)
+
+	got := NewGPUNumaInfo().Update(opt).(*GPUNumaInfo)
+	if alloc := got.GetResourceInfoMap().Allocatable; alloc != "4,5,6,7" {
+		t.Errorf("Allocatable = %q, want 4,5,6,7", alloc)
+	}
+}
+
+func TestUpdate_AllocationsByGKEMinor(t *testing.T) {
+	opt, _ := eightGPUNode(t)
+	// Minors are reversed, so nvidia7 is GPU 0 and nvidia4 is GPU 3.
+	stubGPUAllocations(t, []string{"nvidia7", "nvidia6/vgpu0", "nvidia6/vgpu1", "nvidia4"}, nil)
+
+	got := NewGPUNumaInfo().Update(opt).(*GPUNumaInfo)
+	if alloc := got.GetResourceInfoMap().Allocatable; alloc != "2,4,5,6,7" {
+		t.Errorf("Allocatable = %q, want 2,4,5,6,7", alloc)
+	}
+}
+
+func TestUpdate_UnknownIDsIgnored(t *testing.T) {
+	opt, _ := eightGPUNode(t)
+	// A MIG instance UUID can't be placed without NVML; it must not mark
+	// some other GPU as used.
+	stubGPUAllocations(t, []string{"MIG-1234", "GPU-not-on-this-node"}, nil)
+
+	got := NewGPUNumaInfo().Update(opt).(*GPUNumaInfo)
+	if alloc := got.GetResourceInfoMap().Allocatable; alloc != "0,1,2,3,4,5,6,7" {
+		t.Errorf("Allocatable = %q, want every GPU free", alloc)
+	}
+}
+
+func TestUpdate_FreedGPUsReported(t *testing.T) {
+	opt, uuids := eightGPUNode(t)
+	stubGPUAllocations(t, []string{uuids[0]}, nil)
+	first := NewGPUNumaInfo().Update(opt).(*GPUNumaInfo)
+
+	// The pod is deleted: the kubelet stops listing its GPU right away, unlike
+	// the checkpoint file, so the change must be reported.
+	stubGPUAllocations(t, nil, nil)
+	second := first.Update(opt)
+	if second == nil {
+		t.Fatal("Update() after the pod left returned nil, want the freed GPU reported")
+	}
+	if alloc := second.(*GPUNumaInfo).GetResourceInfoMap().Allocatable; alloc != "0,1,2,3,4,5,6,7" {
+		t.Errorf("Allocatable = %q, want every GPU free", alloc)
+	}
+}
+
+func TestUpdate_KubeletErrorKeepsLastAllocations(t *testing.T) {
+	opt, uuids := eightGPUNode(t)
+	stubGPUAllocations(t, []string{uuids[0], uuids[1]}, nil)
+	first := NewGPUNumaInfo().Update(opt).(*GPUNumaInfo)
+
+	// Reporting every GPU as free while the kubelet is unreachable would let
+	// the scheduler place pods on GPUs that are in use.
+	stubGPUAllocations(t, nil, errors.New("connection refused"))
+	if again := first.Update(opt); again != nil {
+		t.Errorf("Update() during a kubelet error = %+v, want nil (no change)", again)
+	}
+}
+
+func TestUpdate_NoDriverInformation(t *testing.T) {
+	opt, uuids := eightGPUNode(t)
+	opt.NvidiaGPUProcPath = filepath.Join(t.TempDir(), "missing")
+	stubGPUAllocations(t, []string{uuids[0]}, nil)
+
+	got := NewGPUNumaInfo().Update(opt).(*GPUNumaInfo)
+	if len(got.gpuDevices) != 8 {
+		t.Errorf("found %d GPUs, want 8: topology must still be reported", len(got.gpuDevices))
 	}
 }
 
@@ -491,5 +588,38 @@ func TestGetResourceInfoMap_AllAllocated(t *testing.T) {
 	}
 	if resInfo.Allocatable != "" {
 		t.Errorf("Allocatable = %q, want empty", resInfo.Allocatable)
+	}
+}
+
+func TestListGPUAllocations(t *testing.T) {
+	orig := client
+	t.Cleanup(func() { client = orig })
+	client = &fakePodResourcesClient{resp: &podresv1.ListPodResourcesResponse{
+		PodResources: []*podresv1.PodResources{{
+			Name: "vllm-0", Namespace: "ml",
+			Containers: []*podresv1.ContainerResources{{
+				Name: "server",
+				Devices: []*podresv1.ContainerDevices{
+					{ResourceName: "nvidia.com/gpu", DeviceIds: []string{"GPU-a", "GPU-b"}},
+					{ResourceName: "nvidia.com/gpu.shared", DeviceIds: []string{"GPU-c::2"}},
+					{ResourceName: "nvidia.com/mig-1g.10gb", DeviceIds: []string{"MIG-x"}},
+					{ResourceName: "example.com/nic", DeviceIds: []string{"eth1"}},
+				},
+			}},
+		}},
+	}}
+
+	got, err := listGPUAllocations()
+	if err != nil {
+		t.Fatalf("listGPUAllocations() error = %v", err)
+	}
+	want := []string{"GPU-a", "GPU-b", "GPU-c::2"}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("listGPUAllocations() = %v, want %v", got, want)
+	}
+
+	client = nil
+	if _, err := listGPUAllocations(); err == nil {
+		t.Error("listGPUAllocations() with no client: expected an error")
 	}
 }

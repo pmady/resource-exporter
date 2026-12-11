@@ -62,7 +62,6 @@ spec:
             - --logtostderr
             - --kubelet-conf=/host/kubeletconf/config.yaml
             - --cpu-manager-state=/host/kubelet/cpu_manager_state
-            - --device-plugin-checkpoint=/host/kubelet/device-plugins/kubelet_internal_checkpoint
             - --device-path=/host/device
             - --pci-device-path=/host/sys/bus/pci/devices
             - --pod-resource-sock=/host/podresources

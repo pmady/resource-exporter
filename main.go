@@ -75,19 +75,22 @@ func main() {
 		return
 	}
 
-	if opt.EnableGetCpuIDByPodResourceList {
-		err = numatopo.InitPodResourcesClient(opt.PodResourceSockPath)
-		if err != nil {
+	// The PodResources API is also the only source of GPU allocations, so
+	// connect even when CPU IDs come from cpu_manager_state.
+	err = numatopo.InitPodResourcesClient(opt.PodResourceSockPath)
+	if err != nil {
+		klog.Errorf("Failed to init podresources client, GPU allocations won't be tracked: %v", err)
+		if opt.EnableGetCpuIDByPodResourceList {
 			// Fall back to the cpu_manager_state file-based method instead of
 			// leaving the client nil: a nil client would make every NUMA
 			// allocation update fail, so the node topology would silently stop
 			// being reported. Degrading keeps the daemon reporting, just via the
 			// legacy (less reliable) source.
-			klog.Errorf("Failed to init podresources client, falling back to cpu_manager_state method: %v", err)
+			klog.Errorf("Falling back to the cpu_manager_state method for CPU allocations")
 			opt.EnableGetCpuIDByPodResourceList = false
-		} else {
-			defer numatopo.ClosePodResourcesClient()
 		}
+	} else {
+		defer numatopo.ClosePodResourcesClient()
 	}
 
 	// Initialize Numatopology informer cache

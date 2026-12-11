@@ -24,17 +24,21 @@ type ClientOptions struct {
 // sysfs view; set the flag to a host mount when the runtime masks /sys.
 const DefaultPCIDevicePath = "/sys/bus/pci/devices"
 
+// DefaultNvidiaGPUProcPath is where the NVIDIA driver lists each GPU's UUID and
+// device minor number, used to match device plugin IDs to GPUs.
+const DefaultNvidiaGPUProcPath = "/proc/driver/nvidia/gpus"
+
 // Argument is the object to save config set
 type Argument struct {
-	CheckInterval          time.Duration
-	KubeletConf            string
-	DevicePath             string
-	PCIDevicePath          string
-	PodResourceSockPath    string
-	CPUMngState            string
-	DevicePluginCheckpoint string
-	ResReserved            map[string]string
-	KubeClientOptions      ClientOptions
+	CheckInterval       time.Duration
+	KubeletConf         string
+	DevicePath          string
+	PCIDevicePath       string
+	PodResourceSockPath string
+	CPUMngState         string
+	NvidiaGPUProcPath   string
+	ResReserved         map[string]string
+	KubeClientOptions   ClientOptions
 
 	// EnableGetCpuIDByPodResourceList enable get cpu id by PodResourcesLister API
 	EnableGetCpuIDByPodResourceList bool
@@ -54,7 +58,7 @@ func (args *Argument) AddFlags(fs *pflag.FlagSet) {
 	fs.StringVar(&args.DevicePath, "device-path", args.DevicePath, "Path to device information")
 	fs.StringVar(&args.PCIDevicePath, "pci-device-path", DefaultPCIDevicePath, "Path to the sysfs PCI device directory used for GPU topology discovery")
 	fs.StringVar(&args.CPUMngState, "cpu-manager-state", args.CPUMngState, "Path to cpu_manager_state")
-	fs.StringVar(&args.DevicePluginCheckpoint, "device-plugin-checkpoint", args.DevicePluginCheckpoint, "Path to kubelet_internal_checkpoint")
+	fs.StringVar(&args.NvidiaGPUProcPath, "nvidia-gpu-proc-path", DefaultNvidiaGPUProcPath, "Path to the NVIDIA driver's per-GPU information directory, used to match allocated GPU device IDs to GPUs")
 	fs.Var(cliflag.NewMapStringString(&args.ResReserved), "res-reserved", "kubelet reserved resource  (e.g. cpu=200m,memory=500Mi")
 
 	fs.StringVar(&args.KubeClientOptions.Master, "master", args.KubeClientOptions.Master, "The address of the Kubernetes API server (overrides any value in kubeconfig)")
